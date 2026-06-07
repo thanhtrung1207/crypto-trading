@@ -1,0 +1,24 @@
+# Maven
+target/
+!.mvn/wrapper/maven-wrapper.jar
+
+# IDE
+.idea/
+*.iml
+.vscode/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Compiled
+*.class
+
+# Logs
+*.log
+
+# H2 database files
+*.db
+*.trace.db
+*.lock.db
