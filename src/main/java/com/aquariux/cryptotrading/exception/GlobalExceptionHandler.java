@@ -2,8 +2,11 @@ package com.aquariux.cryptotrading.exception;
 
 import com.aquariux.cryptotrading.dto.response.ErrorResponse;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.CannotAcquireLockException;
+import org.springframework.dao.PessimisticLockingFailureException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
@@ -46,6 +49,22 @@ public class GlobalExceptionHandler {
                 .collect(Collectors.joining(", "));
         log.warn("Validation error: {}", message);
         return buildResponse(HttpStatus.BAD_REQUEST, "VALIDATION_ERROR", message);
+    }
+
+    /**
+     * Triggered when two concurrent trades touch the same wallet and a lock cannot
+     * be acquired (pessimistic) or a stale version is detected (optimistic).
+     * Returns 409 so the client can safely retry the trade.
+     */
+    @ExceptionHandler({
+            ObjectOptimisticLockingFailureException.class,
+            PessimisticLockingFailureException.class,
+            CannotAcquireLockException.class
+    })
+    public ResponseEntity<ErrorResponse> handleConcurrentModification(Exception ex) {
+        log.warn("Concurrent wallet modification detected: {}", ex.getMessage());
+        return buildResponse(HttpStatus.CONFLICT, "CONCURRENT_MODIFICATION",
+                "The request could not be completed due to a concurrent update. Please retry.");
     }
 
     @ExceptionHandler(Exception.class)

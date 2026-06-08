@@ -9,6 +9,7 @@ import jakarta.persistence.PrePersist;
 import jakarta.persistence.PreUpdate;
 import jakarta.persistence.Table;
 import jakarta.persistence.UniqueConstraint;
+import jakarta.persistence.Version;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
@@ -39,6 +40,15 @@ public class Wallet {
 
     @Column(name = "balance", precision = 30, scale = 10)
     private BigDecimal balance;
+
+    /**
+     * Optimistic locking version. Acts as a safety net: any update path that does
+     * not go through the pessimistic FOR UPDATE query will still fail with an
+     * OptimisticLockException on a concurrent modification, preventing lost updates.
+     */
+    @Version
+    @Column(name = "version")
+    private Long version;
 
     @Column(name = "updated_at")
     private LocalDateTime updatedAt;

@@ -1,7 +1,7 @@
 package com.aquariux.cryptotrading.controller;
 
 import com.aquariux.cryptotrading.dto.response.PriceResponse;
-import com.aquariux.cryptotrading.repository.AggregatedPriceRepository;
+import com.aquariux.cryptotrading.service.PriceCacheService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.responses.ApiResponses;
@@ -18,10 +18,10 @@ import java.util.stream.Collectors;
 @Tag(name = "Price", description = "Price aggregation APIs")
 public class PriceController {
 
-    private final AggregatedPriceRepository aggregatedPriceRepository;
+    private final PriceCacheService priceCacheService;
 
-    public PriceController(AggregatedPriceRepository aggregatedPriceRepository) {
-        this.aggregatedPriceRepository = aggregatedPriceRepository;
+    public PriceController(PriceCacheService priceCacheService) {
+        this.priceCacheService = priceCacheService;
     }
 
     @GetMapping
@@ -31,7 +31,8 @@ public class PriceController {
             @ApiResponse(responseCode = "200", description = "Latest prices retrieved successfully")
     })
     public List<PriceResponse> getLatestPrices() {
-        return aggregatedPriceRepository.findLatestPricesForAllPairs().stream()
+        // Serve from the in-memory cache instead of querying the DB on every request.
+        return priceCacheService.getAllLatestPrices().stream()
                 .map(price -> PriceResponse.builder()
                         .tradingPair(price.getTradingPair())
                         .bidPrice(price.getBidPrice())

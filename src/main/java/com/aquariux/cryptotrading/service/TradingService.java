@@ -16,13 +16,17 @@ import com.aquariux.cryptotrading.repository.TradingTransactionRepository;
 import com.aquariux.cryptotrading.repository.UserRepository;
 import com.aquariux.cryptotrading.repository.WalletRepository;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
-import java.util.List;
-import java.util.stream.Collectors;
+import java.util.Arrays;
+import java.util.Optional;
 
 @Slf4j
 @Service
@@ -32,15 +36,18 @@ public class TradingService {
     private static final int AMOUNT_SCALE = 10;
 
     private final AggregatedPriceRepository aggregatedPriceRepository;
+    private final PriceCacheService priceCacheService;
     private final WalletRepository walletRepository;
     private final TradingTransactionRepository tradingTransactionRepository;
     private final UserRepository userRepository;
 
     public TradingService(AggregatedPriceRepository aggregatedPriceRepository,
+                          PriceCacheService priceCacheService,
                           WalletRepository walletRepository,
                           TradingTransactionRepository tradingTransactionRepository,
                           UserRepository userRepository) {
         this.aggregatedPriceRepository = aggregatedPriceRepository;
+        this.priceCacheService = priceCacheService;
         this.walletRepository = walletRepository;
         this.tradingTransactionRepository = tradingTransactionRepository;
         this.userRepository = userRepository;
@@ -56,8 +63,7 @@ public class TradingService {
         TransactionType type = TransactionType.valueOf(request.getType());
         String cryptoSymbol = tradingPair.getBaseCurrency();
 
-        AggregatedPrice latestPrice = aggregatedPriceRepository
-                .findTopByTradingPairOrderByCreatedAtDesc(request.getTradingPair())
+        AggregatedPrice latestPrice = getLatestPrice(request.getTradingPair())
                 .orElseThrow(() -> new PriceNotAvailableException(
                         "Price not available for trading pair: " + request.getTradingPair()));
 
@@ -75,35 +81,43 @@ public class TradingService {
 
         Long userId = request.getUserId();
 
+        // Always acquire wallet locks in a deterministic order (alphabetical by
+        // currency symbol), regardless of trade direction. A BUY touches the
+        // USDT and crypto wallets and so does a SELL, only in the opposite order.
+        // If BUY locked USDT-then-crypto while SELL locked crypto-then-USDT, two
+        // concurrent trades on the same user could each hold one lock and wait on
+        // the other, producing a classic deadlock. Sorting the currencies first
+        // guarantees every transaction grabs the locks in the same sequence.
+        String[] currencies = new String[]{USDT, cryptoSymbol};
+        Arrays.sort(currencies); // deterministic order
+
+        Wallet firstWallet = getOrCreateWallet(userId, currencies[0]);
+        Wallet secondWallet = getOrCreateWallet(userId, currencies[1]);
+
+        // Map the locked wallets back to their logical roles.
+        Wallet usdtWallet = firstWallet.getCurrencySymbol().equals(USDT) ? firstWallet : secondWallet;
+        Wallet cryptoWallet = firstWallet.getCurrencySymbol().equals(USDT) ? secondWallet : firstWallet;
+
         if (type == TransactionType.BUY) {
-            Wallet usdtWallet = getWallet(userId, USDT);
             if (usdtWallet.getBalance().compareTo(totalAmount) < 0) {
                 throw new InsufficientBalanceException(
                         "Insufficient USDT balance. Required: " + totalAmount
                                 + ", available: " + usdtWallet.getBalance());
             }
             usdtWallet.setBalance(usdtWallet.getBalance().subtract(totalAmount));
-
-            Wallet cryptoWallet = getOrCreateWallet(userId, cryptoSymbol);
             cryptoWallet.setBalance(cryptoWallet.getBalance().add(quantity));
-
-            walletRepository.save(usdtWallet);
-            walletRepository.save(cryptoWallet);
         } else {
-            Wallet cryptoWallet = getWallet(userId, cryptoSymbol);
             if (cryptoWallet.getBalance().compareTo(quantity) < 0) {
                 throw new InsufficientBalanceException(
                         "Insufficient " + cryptoSymbol + " balance. Required: " + quantity
                                 + ", available: " + cryptoWallet.getBalance());
             }
             cryptoWallet.setBalance(cryptoWallet.getBalance().subtract(quantity));
-
-            Wallet usdtWallet = getOrCreateWallet(userId, USDT);
             usdtWallet.setBalance(usdtWallet.getBalance().add(totalAmount));
-
-            walletRepository.save(cryptoWallet);
-            walletRepository.save(usdtWallet);
         }
+
+        walletRepository.save(usdtWallet);
+        walletRepository.save(cryptoWallet);
 
         TradingTransaction transaction = TradingTransaction.builder()
                 .userId(userId)
@@ -121,23 +135,44 @@ public class TradingService {
         return toResponse(saved);
     }
 
-    public List<TradeResponse> getTradingHistory(Long userId) {
+    public Page<TradeResponse> getTradingHistory(Long userId, int page, int size) {
         if (!userRepository.existsById(userId)) {
             throw new UserNotFoundException("User not found: " + userId);
         }
-        return tradingTransactionRepository.findByUserIdOrderByCreatedAtDesc(userId).stream()
-                .map(this::toResponse)
-                .collect(Collectors.toList());
+        Pageable pageable = PageRequest.of(page, size, Sort.by(Sort.Direction.DESC, "createdAt"));
+        return tradingTransactionRepository.findByUserIdOrderByCreatedAtDesc(userId, pageable)
+                .map(this::toResponse);
+    }
+
+    /**
+     * Resolves the latest price for a trading pair using a fast-read strategy:
+     * the in-memory cache is consulted first and, only if it has no entry yet
+     * (e.g. on startup before the first aggregation cycle, or in tests that seed
+     * the DB directly), it falls back to the database. This keeps the hot trade
+     * path off the ever-growing prices table while staying resilient at startup.
+     */
+    private Optional<AggregatedPrice> getLatestPrice(String tradingPair) {
+        // Try cache first
+        Optional<AggregatedPrice> cached = priceCacheService.getLatestPrice(tradingPair);
+        if (cached.isPresent()) {
+            return cached;
+        }
+        // Fallback to DB (for startup before first scheduler run)
+        return aggregatedPriceRepository.findTopByTradingPairOrderByCreatedAtDesc(tradingPair);
     }
 
     private Wallet getWallet(Long userId, String currencySymbol) {
-        return walletRepository.findByUserIdAndCurrencySymbol(userId, currencySymbol)
+        // Acquire a pessimistic write lock so the balance read here cannot be
+        // invalidated by a concurrent trade before this transaction commits.
+        return walletRepository.findByUserIdAndCurrencySymbolForUpdate(userId, currencySymbol)
                 .orElseThrow(() -> new InsufficientBalanceException(
                         "Insufficient " + currencySymbol + " balance. No wallet found."));
     }
 
     private Wallet getOrCreateWallet(Long userId, String currencySymbol) {
-        return walletRepository.findByUserIdAndCurrencySymbol(userId, currencySymbol)
+        // Lock the existing row (FOR UPDATE) when present; otherwise create a new
+        // wallet. Locking prevents lost updates on the credited balance.
+        return walletRepository.findByUserIdAndCurrencySymbolForUpdate(userId, currencySymbol)
                 .orElseGet(() -> Wallet.builder()
                         .userId(userId)
                         .currencySymbol(currencySymbol)

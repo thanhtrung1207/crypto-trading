@@ -8,6 +8,7 @@ import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.responses.ApiResponses;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
+import org.springframework.data.domain.Page;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -16,8 +17,6 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
-
-import java.util.List;
 
 @RestController
 @RequestMapping("/api/v1/trades")
@@ -51,7 +50,12 @@ public class TradeController {
             @ApiResponse(responseCode = "200", description = "Trading history retrieved successfully"),
             @ApiResponse(responseCode = "404", description = "User not found")
     })
-    public List<TradeResponse> getTradingHistory(@RequestParam Long userId) {
-        return tradingService.getTradingHistory(userId);
+    public ResponseEntity<Page<TradeResponse>> getTradingHistory(
+            @RequestParam Long userId,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "20") int size) {
+        // Cap max size to prevent abuse
+        size = Math.min(size, 100);
+        return ResponseEntity.ok(tradingService.getTradingHistory(userId, page, size));
     }
 }

@@ -35,12 +35,15 @@ public class PriceAggregationService {
 
     private final WebClient webClient;
     private final AggregatedPriceRepository aggregatedPriceRepository;
+    private final PriceCacheService priceCacheService;
 
     @Autowired
     public PriceAggregationService(WebClient webClient,
-                                   AggregatedPriceRepository aggregatedPriceRepository) {
+                                   AggregatedPriceRepository aggregatedPriceRepository,
+                                   PriceCacheService priceCacheService) {
         this.webClient = webClient;
         this.aggregatedPriceRepository = aggregatedPriceRepository;
+        this.priceCacheService = priceCacheService;
     }
 
     /**
@@ -64,6 +67,9 @@ public class PriceAggregationService {
             Optional<AggregatedPrice> aggregated = aggregate(pair, quotes);
             if (aggregated.isPresent()) {
                 AggregatedPrice saved = aggregatedPriceRepository.save(aggregated.get());
+                // Refresh the in-memory cache so read paths see the latest price
+                // without querying the (ever-growing) DB table.
+                priceCacheService.updatePrice(saved);
                 anyPersisted = true;
                 log.info("Aggregated price saved -> pair={}, bid={}, ask={}",
                         saved.getTradingPair(), saved.getBidPrice(), saved.getAskPrice());
@@ -201,7 +207,7 @@ public class PriceAggregationService {
     }
 
     private BigDecimal parseBigDecimal(String value) {
-        if (value == null || value.isBlank()) {
+        if (value == null || value.isEmpty()) {
             return null;
         }
         try {
